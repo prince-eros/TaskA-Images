@@ -12,6 +12,8 @@ BUCKET_TERMS: Dict[str, List[str]] = {
         "face",
         "elderly",
         "wrinkles",
+        "young boy",
+        "young girl",
         "man",
         "woman",
         "people",

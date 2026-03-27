@@ -1,312 +1,237 @@
 from __future__ import annotations
 
+import importlib
+import json
 import logging
-from typing import Dict, List
-
-import requests
+import time
+from pathlib import Path
+from typing import Any, Dict, List
 
 from pipeline.models import ImageCandidate
-
+from sources.base_source import BaseSource
+from utils.request_handler import RequestHandler
 
 LOGGER = logging.getLogger(__name__)
 
+DEFAULT_SOURCES_CONFIG: Dict[str, List[str]] = {
+    "enabled_sources": [
+        "pexels",
+        "pixabay",
+        "unsplash",
+        "nypl",
+        "europeana",
+        "wikimedia",
+        "smithsonian",
+        "internetarchive",
+        "bing",
+        "opengovernindia",
+    ],
+    "priority_order": [
+        "pexels",
+        "pixabay",
+        "unsplash",
+        "opengovernindia",
+        "internetarchive",
+        "wikimedia",
+        "bing",
+        "smithsonian",
+        "nypl",
+        "europeana",
+    ],
+}
+
 
 class SourceManager:
-    def __init__(self, api_keys: Dict[str, str], timeout_seconds: int = 30) -> None:
+    def __init__(
+        self,
+        api_keys: Dict[str, str],
+        project_root: Path,
+        timeout_seconds: int = 30,
+        max_retries: int = 3,
+    ) -> None:
         self.api_keys = api_keys
-        self.timeout_seconds = timeout_seconds
-        self.session = requests.Session()
+        self.project_root = project_root
+        self.request_handler = RequestHandler(timeout_seconds=timeout_seconds, max_retries=max_retries)
+        self.sources_config_path = project_root / "config" / "sources_config.json"
 
+        self.source_order = self._read_source_order()
+        self.sources = self._load_sources()
+
+        # ✅ NEW: tracking
+        self.source_failures: Dict[str, int] = {}
+        self.source_exhausted: Dict[str, bool] = {}
+        self.last_request_time: Dict[str, float] = {}
+
+    # =========================
+    # SEARCH
+    # =========================
     def search(self, source: str, query: str, page: int, per_page: int) -> List[ImageCandidate]:
-        if source == "pexels":
-            return self._search_pexels(query=query, page=page, per_page=per_page)
-        if source == "pixabay":
-            return self._search_pixabay(query=query, page=page, per_page=per_page)
-        if source == "unsplash":
-            return self._search_unsplash(query=query, page=page, per_page=per_page)
-        if source == "smithsonian":
-            return self._search_smithsonian(query=query, page=page, per_page=per_page)
-        if source == "nypl":
-            return self._search_nypl(query=query, page=page, per_page=per_page)
-        if source == "europeana":
-            return self._search_europeana(query=query, page=page, per_page=per_page)
-        raise ValueError(f"Unsupported source: {source}")
+        if self.source_exhausted.get(source, False):
+            return []
 
-    def _search_pexels(self, query: str, page: int, per_page: int) -> List[ImageCandidate]:
-        response = self.session.get(
-            "https://api.pexels.com/v1/search",
-            params={"query": query, "page": page, "per_page": per_page},
-            headers={"Authorization": self.api_keys["pexels"]},
-            timeout=self.timeout_seconds,
-        )
-        response.raise_for_status()
-        payload = response.json()
-        photos = payload.get("photos", [])
+        self._respect_rate_limit(source)
+
+        source_impl = self.sources.get(source)
+        if not source_impl:
+            raise ValueError(f"Unsupported or disabled source: {source}")
+
+        try:
+            raw_items = source_impl.search(query=query, page=page, per_page=per_page)
+        except Exception as e:
+            LOGGER.warning(f"{source} failed: {e}")
+            self._mark_failure(source)
+            return []
+
+        if not raw_items:
+            self._mark_failure(source)
+        else:
+            self.source_failures[source] = 0  # reset on success
 
         candidates: List[ImageCandidate] = []
-        for photo in photos:
-            src = photo.get("src", {})
-            # Prefer high-quality variants that are more likely to satisfy max-dimension constraints.
-            image_url = src.get("large2x") or src.get("large") or src.get("original") or src.get("medium")
-            if not image_url:
-                continue
-            candidates.append(
-                ImageCandidate(
-                    source="pexels",
-                    query=query,
-                    image_url=image_url,
-                    original_url=photo.get("url", ""),
-                    page_url=photo.get("url", ""),
-                    source_id=str(photo.get("id", "")),
-                    title=photo.get("alt", ""),
-                    description=photo.get("alt", ""),
-                    tags=[query],
-                    width=int(photo.get("width") or 0),
-                    height=int(photo.get("height") or 0),
-                    license="free-commercial",
-                    alternate_urls={
-                        "tiny": src.get("tiny", ""),
-                        "small": src.get("small", ""),
-                        "medium": src.get("medium", ""),
-                        "large": src.get("large", ""),
-                        "large2x": src.get("large2x", ""),
-                        "original": src.get("original", ""),
-                    },
-                    extra={"photographer": photo.get("photographer", "")},
-                )
-            )
+        for item in raw_items:
+            mapped = self._to_candidate(item=item, query=query, source_name=source)
+            if mapped:
+                candidates.append(mapped)
+
         return candidates
 
-    def _search_pixabay(self, query: str, page: int, per_page: int) -> List[ImageCandidate]:
-        response = self.session.get(
-            "https://pixabay.com/api/",
-            params={
-                "key": self.api_keys["pixabay"],
-                "q": query,
-                "image_type": "photo",
-                "per_page": per_page,
-                "page": page,
-                "safesearch": "true",
-            },
-            timeout=self.timeout_seconds,
+    # =========================
+    # SOURCE ROTATION
+    # =========================
+    def active_source_names(self) -> List[str]:
+        return [s for s in self.sources.keys() if not self.source_exhausted.get(s, False)]
+
+    # =========================
+    # FAILURE / EXHAUSTION
+    # =========================
+    def _mark_failure(self, source: str) -> None:
+        self.source_failures[source] = self.source_failures.get(source, 0) + 1
+
+        # ✅ after 3 failures → mark exhausted
+        if self.source_failures[source] >= 3:
+            LOGGER.warning(f"{source} marked as exhausted")
+            self.source_exhausted[source] = True
+
+    # =========================
+    # RATE LIMIT
+    # =========================
+    def _respect_rate_limit(self, source: str) -> None:
+        now = time.time()
+        last = self.last_request_time.get(source, 0)
+
+        # simple throttle (1 req/sec per source)
+        if now - last < 1:
+            time.sleep(1 - (now - last))
+
+        self.last_request_time[source] = time.time()
+
+    # =========================
+    # API KEY CHECK
+    # =========================
+    def source_requires_api_key(self, source: str) -> bool:
+        source_impl = self.sources.get(source)
+        if not source_impl:
+            return True
+        return bool(getattr(source_impl, "requires_api_key", True))
+
+    def is_source_enabled(self, source: str) -> bool:
+        return source in self.sources
+
+    # =========================
+    # DOWNLOAD PREP (IMPORTANT)
+    # =========================
+    def prepare_for_download(self, candidate: ImageCandidate) -> None:
+        source_impl = self.sources.get(candidate.source)
+        if not source_impl:
+            return
+
+        # ✅ CRITICAL: Unsplash tracking happens here
+        source_impl.prepare_for_download(
+            {
+                "id": candidate.source_id,
+                "source": candidate.source,
+                "download_location": candidate.download_location,
+                "image_url": candidate.image_url,
+            }
         )
-        response.raise_for_status()
-        payload = response.json()
-        hits = payload.get("hits", [])
 
-        candidates: List[ImageCandidate] = []
-        for hit in hits:
-            image_url = hit.get("fullHDURL") or hit.get("largeImageURL") or hit.get("webformatURL")
-            if not image_url:
+    # =========================
+    # CONFIG
+    # =========================
+    def _read_source_order(self) -> List[str]:
+        config_data = DEFAULT_SOURCES_CONFIG
+        if self.sources_config_path.exists():
+            try:
+                config_data = json.loads(self.sources_config_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                LOGGER.warning("Failed reading %s: %s. Falling back to defaults.", self.sources_config_path, exc)
+
+        enabled_sources = set(config_data.get("enabled_sources", []))
+        priority_order = [str(x).strip().lower() for x in config_data.get("priority_order", [])]
+
+        ordered = [name for name in priority_order if name in enabled_sources]
+        leftovers = sorted(enabled_sources - set(ordered))
+        return ordered + leftovers
+
+    # =========================
+    # LOAD SOURCES
+    # =========================
+    def _load_sources(self) -> Dict[str, BaseSource]:
+        loaded: Dict[str, BaseSource] = {}
+
+        for source_name in self.source_order:
+            try:
+                module = importlib.import_module(f"sources.{source_name}_source")
+            except Exception as exc:
+                LOGGER.warning("Source module import failed for %s: %s", source_name, exc)
                 continue
-            raw_tags = hit.get("tags", "")
-            tags = [tag.strip() for tag in raw_tags.split(",") if tag.strip()]
-            candidates.append(
-                ImageCandidate(
-                    source="pixabay",
-                    query=query,
-                    image_url=image_url,
-                    original_url=hit.get("pageURL", ""),
-                    page_url=hit.get("pageURL", ""),
-                    source_id=str(hit.get("id", "")),
-                    title=raw_tags,
-                    description=raw_tags,
-                    tags=tags,
-                    width=int(hit.get("imageWidth") or 0),
-                    height=int(hit.get("imageHeight") or 0),
-                    license="free-commercial",
-                    alternate_urls={
-                        "preview": hit.get("previewURL", ""),
-                        "webformat": hit.get("webformatURL", ""),
-                        "large": hit.get("largeImageURL", ""),
-                        "fullhd": hit.get("fullHDURL", ""),
-                    },
-                    extra={"user": hit.get("user", "")},
-                )
-            )
-        return candidates
 
-    def _search_unsplash(self, query: str, page: int, per_page: int) -> List[ImageCandidate]:
-        response = self.session.get(
-            "https://api.unsplash.com/search/photos",
-            params={"query": query, "page": page, "per_page": per_page, "orientation": "landscape"},
-            headers={"Authorization": f"Client-ID {self.api_keys['unsplash']}"},
-            timeout=self.timeout_seconds,
+            class_name = "".join(part.capitalize() for part in source_name.split("_")) + "Source"
+            source_class = getattr(module, class_name, None)
+
+            if source_class is None:
+                LOGGER.warning("Expected class %s in sources.%s_source", class_name, source_name)
+                continue
+
+            instance = source_class(
+                api_key=self.api_keys.get(source_name, ""),
+                request_handler=self.request_handler,
+            )
+
+            loaded[source_name] = instance
+
+        if not loaded:
+            LOGGER.warning("No source modules loaded.")
+        else:
+            LOGGER.info("Loaded sources: %s", ", ".join(loaded.keys()))
+
+        return loaded
+
+    # =========================
+    # MAP TO CANDIDATE
+    # =========================
+    @staticmethod
+    def _to_candidate(item: Dict[str, Any], query: str, source_name: str) -> ImageCandidate | None:
+        image_url = str(item.get("image_url", "") or "").strip()
+        source_id = str(item.get("id", "") or "").strip()
+
+        if not image_url or not source_id:
+            return None
+
+        return ImageCandidate(
+            source=source_name,
+            query=query,
+            image_url=image_url,
+            original_url=str(item.get("original_url", "") or ""),
+            page_url=str(item.get("page_url", "") or ""),
+            source_id=source_id,
+            title=str(item.get("title", "") or ""),
+            description=str(item.get("description", "") or ""),
+            tags=item.get("tags", []) or [],
+            width=int(item.get("width") or 0),
+            height=int(item.get("height") or 0),
+            license=str(item.get("license", "") or ""),
+            download_location=str(item.get("download_location", "") or ""),
+            alternate_urls=item.get("alternate_urls", {}) or {},
+            extra=item.get("extra", {}) or {},
         )
-        response.raise_for_status()
-        payload = response.json()
-        results = payload.get("results", [])
-
-        candidates: List[ImageCandidate] = []
-        for result in results:
-            urls = result.get("urls", {})
-            image_url = urls.get("regular") or urls.get("full") or urls.get("raw")
-            if not image_url:
-                continue
-            tags = []
-            for item in result.get("tags", []):
-                tag_title = item.get("title")
-                if tag_title:
-                    tags.append(tag_title)
-            desc = result.get("description") or result.get("alt_description") or ""
-            candidates.append(
-                ImageCandidate(
-                    source="unsplash",
-                    query=query,
-                    image_url=image_url,
-                    original_url=result.get("links", {}).get("html", ""),
-                    page_url=result.get("links", {}).get("html", ""),
-                    source_id=str(result.get("id", "")),
-                    title=desc,
-                    description=desc,
-                    tags=tags,
-                    width=int(result.get("width") or 0),
-                    height=int(result.get("height") or 0),
-                    license="unsplash-license",
-                    alternate_urls={
-                        "thumb": urls.get("thumb", ""),
-                        "small": urls.get("small", ""),
-                        "regular": urls.get("regular", ""),
-                        "full": urls.get("full", ""),
-                        "raw": urls.get("raw", ""),
-                    },
-                    extra={"user": result.get("user", {}).get("name", "")},
-                )
-            )
-        return candidates
-
-    def _search_smithsonian(self, query: str, page: int, per_page: int) -> List[ImageCandidate]:
-        start = max(page - 1, 0) * per_page
-        response = self.session.get(
-            "https://api.si.edu/openaccess/api/v1.0/search",
-            params={"api_key": self.api_keys["smithsonian"], "q": query, "start": start, "rows": per_page},
-            timeout=self.timeout_seconds,
-        )
-        response.raise_for_status()
-        payload = response.json()
-        rows = payload.get("response", {}).get("rows", [])
-
-        candidates: List[ImageCandidate] = []
-        for row in rows:
-            content = row.get("content", {})
-            media_items = (
-                content.get("descriptiveNonRepeating", {})
-                .get("online_media", {})
-                .get("media", [])
-            )
-            image_url = ""
-            if media_items:
-                image_url = media_items[0].get("content") or media_items[0].get("thumbnail", "")
-            if not image_url:
-                continue
-            title = content.get("descriptiveNonRepeating", {}).get("title", {}).get("content", "")
-            description = ""
-            notes = content.get("freetext", {}).get("notes", [])
-            if notes:
-                description = notes[0].get("content", "")
-            candidates.append(
-                ImageCandidate(
-                    source="smithsonian",
-                    query=query,
-                    image_url=image_url,
-                    original_url=row.get("url", ""),
-                    page_url=row.get("url", ""),
-                    source_id=str(row.get("id", "")),
-                    title=title,
-                    description=description,
-                    tags=[query],
-                    width=0,
-                    height=0,
-                    license="rights-statement",
-                )
-            )
-        return candidates
-
-    def _search_nypl(self, query: str, page: int, per_page: int) -> List[ImageCandidate]:
-        headers = {"Accept": "application/json"}
-        if self.api_keys.get("nypl"):
-            headers["Authorization"] = f"Token token={self.api_keys['nypl']}"
-
-        response = self.session.get(
-            "https://api.repo.nypl.org/api/v2/search.json",
-            params={"q": query, "page": page, "per_page": per_page},
-            headers=headers,
-            timeout=self.timeout_seconds,
-        )
-        response.raise_for_status()
-        payload = response.json()
-
-        docs = payload.get("response", {}).get("docs", [])
-        candidates: List[ImageCandidate] = []
-        for doc in docs:
-            capture = doc.get("capture", [])
-            image_url = ""
-            if capture:
-                image_url = capture[0]
-            elif doc.get("imageID"):
-                image_url = f"https://iiif.nypl.org/iiif/2/{doc.get('imageID')}/full/full/0/default.jpg"
-            if not image_url:
-                continue
-
-            title_values = doc.get("title", [])
-            title = title_values[0] if title_values else ""
-            candidates.append(
-                ImageCandidate(
-                    source="nypl",
-                    query=query,
-                    image_url=image_url,
-                    original_url=doc.get("uuid", ""),
-                    page_url=doc.get("uuid", ""),
-                    source_id=str(doc.get("uuid", "")),
-                    title=title,
-                    description=title,
-                    tags=[query],
-                    width=0,
-                    height=0,
-                    license="rights-statement",
-                )
-            )
-        return candidates
-
-    def _search_europeana(self, query: str, page: int, per_page: int) -> List[ImageCandidate]:
-        response = self.session.get(
-            "https://api.europeana.eu/record/v2/search.json",
-            params={
-                "wskey": self.api_keys["europeana"],
-                "query": query,
-                "start": max(page - 1, 0) * per_page + 1,
-                "rows": per_page,
-                "media": "true",
-            },
-            timeout=self.timeout_seconds,
-        )
-        response.raise_for_status()
-        payload = response.json()
-        items = payload.get("items", [])
-
-        candidates: List[ImageCandidate] = []
-        for item in items:
-            edm_preview = item.get("edmPreview", [])
-            image_url = edm_preview[0] if edm_preview else ""
-            if not image_url:
-                continue
-            title_values = item.get("title", [])
-            title = title_values[0] if title_values else ""
-            rights_values = item.get("rights", [])
-            candidates.append(
-                ImageCandidate(
-                    source="europeana",
-                    query=query,
-                    image_url=image_url,
-                    original_url=item.get("guid", ""),
-                    page_url=item.get("guid", ""),
-                    source_id=str(item.get("id", "")),
-                    title=title,
-                    description=title,
-                    tags=[query],
-                    width=0,
-                    height=0,
-                    license=rights_values[0] if rights_values else "cc-or-rights-statement",
-                )
-            )
-        return candidates

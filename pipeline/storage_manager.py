@@ -1,123 +1,114 @@
 from __future__ import annotations
 
-import json
-import re
-import shutil
+import hashlib
 from pathlib import Path
-from typing import Dict
-
-from PIL import Image
-
-from pipeline.config import BUCKETS
+from typing import Optional, Tuple
 
 
 class StorageManager:
-    def __init__(self, project_root: Path, bucket_labels: Dict[str, str], accepted_extension: str = ".jpg") -> None:
+    def __init__(self, project_root: Path):
         self.project_root = project_root
-        self.bucket_labels = bucket_labels
-        self.accepted_extension = accepted_extension
 
         self.raw_root = project_root / "raw_downloads"
-        self.processed_root = project_root / "processed"
         self.sorted_root = project_root / "indian_cultural_sorted"
         self.rejected_root = project_root / "rejected"
-        self.counter_path = self.processed_root / "id_counters.json"
 
-        self._counters: Dict[str, int] = {}
+        self.hash_file = project_root / "processed" / "image_hashes.txt"
 
-    def initialize(self) -> None:
+        self.seen_hashes = set()
+
+    # -------------------------
+    # INIT
+    # -------------------------
+    def initialize(self):
         self.raw_root.mkdir(parents=True, exist_ok=True)
-        self.processed_root.mkdir(parents=True, exist_ok=True)
         self.sorted_root.mkdir(parents=True, exist_ok=True)
         self.rejected_root.mkdir(parents=True, exist_ok=True)
 
-        for bucket in BUCKETS:
-            bucket_dir = self.sorted_root / self.bucket_labels[bucket]
-            bucket_dir.mkdir(parents=True, exist_ok=True)
-            for tier in ["256", "512", "1024", "2048"]:
-                (bucket_dir / tier).mkdir(parents=True, exist_ok=True)
+        self.hash_file.parent.mkdir(parents=True, exist_ok=True)
 
-        self._load_counters()
+        if self.hash_file.exists():
+            with self.hash_file.open("r") as f:
+                self.seen_hashes = set(line.strip() for line in f)
 
-    def raw_download_path(self, source: str, bucket: str, source_id: str) -> Path:
-        cleaned_id = re.sub(r"[^a-zA-Z0-9_-]", "_", source_id)[:100] or "unknown"
-        return self.raw_root / source / bucket / cleaned_id
+    # -------------------------
+    # DUPLICATE CHECK
+    # -------------------------
+    def compute_hash(self, file_path: Path) -> str:
+        hasher = hashlib.sha256()
+        with file_path.open("rb") as f:
+            for chunk in iter(lambda: f.read(8192), b""):
+                hasher.update(chunk)
+        return hasher.hexdigest()
 
-    def reserve_image_stem(self, bucket: str) -> str:
-        current = self._counters.get(bucket, 0)
-        while True:
-            current += 1
-            stem = f"image_{current:04d}"
-            if not self._stem_exists(bucket, stem):
-                self._counters[bucket] = current
-                self._save_counters()
-                return stem
+    def is_duplicate(self, file_path: Path) -> bool:
+        img_hash = self.compute_hash(file_path)
+        return img_hash in self.seen_hashes
 
-    def save_accepted(self, raw_path: Path, bucket: str, tier: str, image_stem: str) -> Path:
-        output_path = self.sorted_root / self.bucket_labels[bucket] / tier / f"{image_stem}{self.accepted_extension}"
-        self._convert_to_jpg(raw_path, output_path)
+    def register_hash(self, file_path: Path):
+        img_hash = self.compute_hash(file_path)
+        if img_hash not in self.seen_hashes:
+            self.seen_hashes.add(img_hash)
+            with self.hash_file.open("a") as f:
+                f.write(img_hash + "\n")
 
-        processed_path = self.processed_root / "accepted" / bucket / tier / f"{image_stem}{self.accepted_extension}"
-        processed_path.parent.mkdir(parents=True, exist_ok=True)
-        self._convert_to_jpg(raw_path, processed_path)
-        return output_path
-
-    def save_rejected(self, raw_path: Path, reason: str, source: str, bucket: str, source_id: str) -> Path:
-        cleaned_reason = re.sub(r"[^a-zA-Z0-9_-]", "_", reason)[:40] or "rejected"
-        cleaned_id = re.sub(r"[^a-zA-Z0-9_-]", "_", source_id)[:80] or "unknown"
-        jpg_name = f"{source}_{bucket}_{cleaned_id}_{cleaned_reason}.jpg"
-
-        rejected_path = self.rejected_root / jpg_name
-        processed_path = self.processed_root / "rejected" / jpg_name
-
-        try:
-            self._convert_to_jpg(raw_path, rejected_path)
-            processed_path.parent.mkdir(parents=True, exist_ok=True)
-            self._convert_to_jpg(raw_path, processed_path)
-        except Exception:
-            raw_ext = raw_path.suffix if raw_path.suffix else ".bin"
-            raw_name = f"{source}_{bucket}_{cleaned_id}_{cleaned_reason}{raw_ext}"
-            rejected_path = self.rejected_root / raw_name
-            processed_path = self.processed_root / "rejected" / raw_name
-            rejected_path.parent.mkdir(parents=True, exist_ok=True)
-            processed_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(raw_path, rejected_path)
-            shutil.copy2(raw_path, processed_path)
-
-        return rejected_path
-
-    def _load_counters(self) -> None:
-        if self.counter_path.exists():
-            with self.counter_path.open("r", encoding="utf-8") as file_obj:
-                self._counters = json.load(file_obj)
-        else:
-            self._counters = {bucket: self._scan_existing_max(bucket) for bucket in BUCKETS}
-            self._save_counters()
-
-    def _save_counters(self) -> None:
-        self.counter_path.parent.mkdir(parents=True, exist_ok=True)
-        with self.counter_path.open("w", encoding="utf-8") as file_obj:
-            json.dump(self._counters, file_obj, indent=2)
-
-    def _scan_existing_max(self, bucket: str) -> int:
-        max_id = 0
-        bucket_path = self.sorted_root / self.bucket_labels[bucket]
-        if not bucket_path.exists():
-            return max_id
-        for image_file in bucket_path.rglob("image_*.jpg"):
-            match = re.search(r"image_(\d{4})\.jpg$", image_file.name)
-            if match:
-                max_id = max(max_id, int(match.group(1)))
-        return max_id
-
-    def _stem_exists(self, bucket: str, stem: str) -> bool:
-        bucket_path = self.sorted_root / self.bucket_labels[bucket]
-        if not bucket_path.exists():
-            return False
-        return any(bucket_path.rglob(f"{stem}.jpg"))
-
+    # -------------------------
+    # RESOLUTION BUCKET LOGIC
+    # -------------------------
     @staticmethod
-    def _convert_to_jpg(input_path: Path, output_path: Path) -> None:
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        with Image.open(input_path) as image:
-            image.convert("RGB").save(output_path, format="JPEG", quality=95, optimize=True)
+    def get_resolution_bucket(width: int, height: int) -> Optional[str]:
+        min_dim = min(width, height)
+
+        if min_dim >= 2048:
+            return "2048"
+        elif min_dim >= 1024:
+            return "1024"
+        elif min_dim >= 512:
+            return "512"
+        elif min_dim >= 256:
+            return "256"
+
+        return None  # reject small images
+
+    # -------------------------
+    # SAVE IMAGE TO FINAL STRUCTURE
+    # -------------------------
+    def save_to_sorted(
+        self,
+        image_path: Path,
+        bucket: str,
+        width: int,
+        height: int,
+    ) -> Optional[Path]:
+
+        resolution_bucket = self.get_resolution_bucket(width, height)
+
+        if resolution_bucket is None:
+            return None  # too small
+
+        dest_dir = self.sorted_root / bucket / resolution_bucket
+        dest_dir.mkdir(parents=True, exist_ok=True)
+
+        dest_path = dest_dir / image_path.name
+
+        # Avoid overwrite duplicates
+        if dest_path.exists():
+            return None
+
+        image_path.rename(dest_path)
+
+        self.register_hash(dest_path)
+
+        return dest_path
+
+    # -------------------------
+    # REJECT HANDLING
+    # -------------------------
+    def move_to_rejected(self, file_path: Path, reason: str):
+        dest_dir = self.rejected_root / reason
+        dest_dir.mkdir(parents=True, exist_ok=True)
+
+        dest_path = dest_dir / file_path.name
+
+        if file_path.exists():
+            file_path.rename(dest_path)

@@ -1,0 +1,71 @@
+{
+  "people_portraits": {
+    "pixabay": 140,
+    "pexels": 170,
+    "unsplash": 90,
+    "europeana": 20
+  },
+  "clothing_textiles": {
+    "pexels": 198,
+    "pixabay": 140,
+    "europeana": 20,
+    "unsplash": 62
+  },
+  "architecture": {
+    "pexels": 170,
+    "pixabay": 140,
+    "unsplash": 90,
+    "europeana": 20
+  },
+  "landscape_nature": {
+    "pexels": 170,
+    "pixabay": 140,
+    "unsplash": 90,
+    "europeana": 20,
+    "wikimedia": 14
+  },
+  "urban_street": {
+    "pexels": 170,
+    "pixabay": 140,
+    "europeana": 2,
+    "unsplash": 108
+  },
+  "rural_village": {
+    "pexels": 170,
+    "pixabay": 140,
+    "unsplash": 76
+  },
+  "food_drink": {
+    "pexels": 170,
+    "pixabay": 140,
+    "unsplash": 78
+  },
+  "festivals_rituals": {
+    "pexels": 170,
+    "pixabay": 140,
+    "europeana": 5,
+    "unsplash": 80
+  },
+  "objects_artifacts": {
+    "pexels": 151,
+    "pixabay": 140,
+    "europeana": 1,
+    "unsplash": 80
+  },
+  "animals_wildlife": {
+    "pexels": 140,
+    "pixabay": 140,
+    "europeana": 4,
+    "unsplash": 80
+  },
+  "art_design": {
+    "pexels": 170,
+    "pixabay": 140,
+    "unsplash": 80
+  },
+  "abstract_texture": {
+    "pexels": 140,
+    "pixabay": 140,
+    "unsplash": 80
+  }
+}

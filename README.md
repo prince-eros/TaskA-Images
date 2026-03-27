@@ -7,22 +7,22 @@ Production-grade Python data pipeline for collecting and curating a high-quality
 1. Pexels
 2. Pixabay
 3. Unsplash
-4. NYPL
-5. Europeana
+4. Smithsonian
+5. NYPL
+6. Europeana
+7. Wikimedia Commons
+
+Sources are implemented as independent modules in `sources/` and loaded dynamically from `config/sources_config.json`.
 
 ## Key Features
 
 - Strict source allowlist and source-priority collection order.
-- Fixed per-bucket source distribution:
-  - Pexels: 140
-  - Pixabay: 110
-  - Unsplash: 80
-  - NYPL: 30
-  - Europeana: 20
+- Dynamic source contribution with priority-based fallback until per-bucket target is reached.
 - Strict 12-bucket taxonomy.
 - Indian relevance scoring with positive and negative signal weighting.
 - Portrait-safe logic: portraits are not over-rejected unless strong negative signals exist.
-- Watermark heuristic gate and blur-quality rejection.
+- Strict watermark detection using `boomb0om/watermark-detection` with `convnext-tiny` and threshold `0.5`.
+- Centralized request handling with global `User-Agent`, retries, and timeouts.
 - URL and SHA256 duplicate handling with rejection logging.
 - Resolution-tier sorting by shorter side without resizing.
 - Per-image metadata text generation.
@@ -62,12 +62,27 @@ Under `indian_cultural_sorted/`, each bucket is created with exact names and tie
 pip install -r requirements.txt
 ```
 
+At first run, the pipeline auto-clones `boomb0om/watermark-detection` into `.vendor/watermark-detection`.
+
+Model weights are then downloaded from Hugging Face (`boomb0om/watermark-detectors`) and cached locally.
+Make sure Git is installed and internet access to GitHub and Hugging Face is available.
+
+Configure source enablement and priority in `config/sources_config.json`:
+
+```json
+{
+  "enabled_sources": ["pexels", "pixabay", "unsplash", "nypl", "europeana"],
+  "priority_order": ["pexels", "pixabay", "unsplash", "nypl", "europeana", "smithsonian"]
+}
+```
+
 2. Fill API keys in `.env`:
 
 ```env
 PEXELS_API_KEY=
 PIXABAY_API_KEY=
 UNSPLASH_API_KEY=
+SMITHSONIAN_API_KEY=
 EUROPEANA_API_KEY=
 NYPL_API_KEY=
 ```

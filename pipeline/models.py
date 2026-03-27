@@ -18,6 +18,7 @@ class ImageCandidate:
     width: int = 0
     height: int = 0
     license: str = ""
+    download_location: str = ""
     alternate_urls: Dict[str, str] = field(default_factory=dict)
     extra: Dict[str, str] = field(default_factory=dict)
 

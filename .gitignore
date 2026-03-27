@@ -30,8 +30,7 @@ processed/
 indian_cultural_sorted/
 
 # Runtime tracking/log outputs
-download_log.json
-progress.json
+
 download_log.corrupt_20260319_111217.json
 sparse_collection.log
 

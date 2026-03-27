@@ -39,24 +39,26 @@ SOURCE_PRIORITY: List[str] = [
     "pexels",
     "pixabay",
     "unsplash",
+    "opengovernindia",
+    "internetarchive",
+    "wikimedia",
+    "bing",
+    "smithsonian",
     "nypl",
     "europeana",
 ]
-
-SOURCE_DISTRIBUTION: Dict[str, int] = {
-    "pexels": 170,
-    "pixabay": 140,
-    "unsplash": 110,
-    "nypl": 0,
-    "europeana": 0,
-}
 
 SOURCE_LICENSE_DEFAULTS: Dict[str, str] = {
     "pexels": "free-commercial",
     "pixabay": "free-commercial",
     "unsplash": "unsplash-license",
+    "smithsonian": "rights-statement",
     "nypl": "rights-statement",
     "europeana": "cc-or-rights-statement",
+    "wikimedia": "wikimedia-commons",
+    "internetarchive": "various-cc",
+    "bing": "usage-rights-restrictive",
+    "opengovernindia": "ogl-india",
 }
 
 BUCKET_QUERIES: Dict[str, List[str]] = {
@@ -168,7 +170,11 @@ class PipelineConfig:
     max_retries: int = 3
     per_request_page_size: int = 80
     max_pages_per_query: int = 20
-    watermark_threshold: float = 0.72
+    target_images_per_bucket: int = 420
+    watermark_threshold: float = 0.5
+    watermark_model_name: str = "convnext-tiny"
+    watermark_model_cache_dir: str = ".model_cache/watermark-detection"
+    watermark_device: str = "auto"
     min_blur_variance: float = 50.0
     blur_tolerance: float = 5.0
     max_dimension: int = 2048
@@ -176,9 +182,9 @@ class PipelineConfig:
     accepted_extension: str = ".jpg"
     sparse_tier_minimums: Dict[str, int] = field(default_factory=lambda: {"256": 20, "2048": 20})
     extra_collection_cap_per_bucket: int = 120
+    tier_filter: str | None = None  # Target tier for collection (e.g., "2048")
     buckets: List[str] = field(default_factory=lambda: BUCKETS.copy())
     bucket_labels: Dict[str, str] = field(default_factory=lambda: BUCKET_LABELS.copy())
     source_priority: List[str] = field(default_factory=lambda: SOURCE_PRIORITY.copy())
-    source_distribution: Dict[str, int] = field(default_factory=lambda: SOURCE_DISTRIBUTION.copy())
     bucket_queries: Dict[str, List[str]] = field(default_factory=lambda: BUCKET_QUERIES.copy())
     source_license_defaults: Dict[str, str] = field(default_factory=lambda: SOURCE_LICENSE_DEFAULTS.copy())

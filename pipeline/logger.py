@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import csv
 import json
+import logging
 from datetime import datetime
 from collections import defaultdict
 from dataclasses import asdict
@@ -15,6 +16,7 @@ class JsonLogger:
     def __init__(self, log_path: Path) -> None:
         self.log_path = log_path
         self.records: List[Dict] = []
+
         if self.log_path.exists():
             with self.log_path.open("r", encoding="utf-8-sig") as file_obj:
                 raw_text = file_obj.read()
@@ -74,7 +76,9 @@ class JsonLogger:
 
     def _backup_corrupt_log(self, raw_text: str) -> None:
         timestamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
-        backup_path = self.log_path.with_name(f"{self.log_path.stem}.corrupt_{timestamp}.json")
+        backup_path = self.log_path.with_name(
+            f"{self.log_path.stem}.corrupt_{timestamp}.json"
+        )
         backup_path.write_text(raw_text, encoding="utf-8")
 
 
@@ -88,6 +92,7 @@ class StatsLogger:
 
     def rebuild_from_records(self, records: List[Dict]) -> None:
         self.stats = defaultdict(lambda: defaultdict(lambda: defaultdict(int)))
+
         for record in records:
             if record.get("status") != "accepted":
                 continue
@@ -113,8 +118,10 @@ class StatsLogger:
 
     def _flush(self) -> None:
         self.csv_path.parent.mkdir(parents=True, exist_ok=True)
+
         with self.csv_path.open("w", newline="", encoding="utf-8") as file_obj:
             writer = csv.writer(file_obj)
+
             writer.writerow([
                 "bucket",
                 "source",
@@ -128,6 +135,7 @@ class StatsLogger:
             for bucket in sorted(self.stats.keys()):
                 for source in sorted(self.stats[bucket].keys()):
                     data = self.stats[bucket][source]
+
                     writer.writerow([
                         bucket,
                         source,
@@ -144,16 +152,42 @@ class StatsLogger:
 
         with self.csv_path.open("r", newline="", encoding="utf-8-sig") as file_obj:
             reader = csv.DictReader(file_obj)
+
             for row in reader:
                 bucket = (row.get("bucket") or "").strip()
                 source = (row.get("source") or "").strip()
+
                 if not bucket or not source:
                     continue
 
                 for tier in ["256", "512", "1024", "2048", "total"]:
                     key = f"count_{tier}" if tier != "total" else "total"
                     value = row.get(key, "0")
+
                     try:
                         self.stats[bucket][source][tier] = int(value)
                     except (TypeError, ValueError):
                         self.stats[bucket][source][tier] = 0
+
+
+# =========================================================
+# STANDARD LOGGER (FOR CONSOLE LOGGING)
+# =========================================================
+
+def _setup_console_logger():
+    logger = logging.getLogger("pipeline")
+    logger.setLevel(logging.INFO)
+
+    if not logger.handlers:
+        handler = logging.StreamHandler()
+        formatter = logging.Formatter(
+            "%(asctime)s | %(levelname)s | %(message)s"
+        )
+        handler.setFormatter(formatter)
+        logger.addHandler(handler)
+
+    return logger
+
+
+# ✅ GLOBAL LOGGER (USED IN PIPELINE)
+LOGGER = _setup_console_logger()
